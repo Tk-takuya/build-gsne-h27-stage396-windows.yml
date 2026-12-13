@@ -1,0 +1,61 @@
+name: GSNE H27 Stage399 fixed PDC probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source archive and SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $matches = @(Get-ChildItem -Path . -File -Recurse -Filter 'GSNE_H27_STAGE399_PDC_PROBE_SOURCE.zip')
+          $matches.FullName | Out-File logs/source-locations.txt
+          if ($matches.Count -ne 1) { throw "Expected exactly one Stage399 source ZIP; found $($matches.Count)" }
+          $archive = $matches[0].FullName
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hash | Out-File logs/source-sha256.txt
+          if ($hash -ne 'c7ab1a746fc3ab8e5f052112aaf40358adb019c3fb99adbde6a30fb6caa0c7d3') { throw 'Source ZIP SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath work
+          python -c "import pathlib,hashlib; r=pathlib.Path('work'); a=[(h,n) for h,n in (line.split('  ',1) for line in (r/'SDK_SHA256SUMS.txt').read_text().splitlines())]; assert len(a)==1002; assert all(hashlib.sha256((r/'sdk'/n).read_bytes()).hexdigest()==h for h,n in a); print('SDK source verified',len(a))" 2>&1 | Tee-Object logs/source-verify.log
+          if ($LASTEXITCODE -ne 0) { throw 'SDK source verification failed' }
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = (Resolve-Path work/sdk).Path
+          cmake -S work/probe -B build -G 'Visual Studio 17 2022' -A x64 "-DVST3_SDK=$sdk" 2>&1 | Tee-Object logs/configure.log
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          cmake --build build --config Release --target GSNE_PDC_Probe validator --parallel 4 2>&1 | Tee-Object logs/build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Validate five fixed latency profiles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = (Resolve-Path build/GSNE_PDC_Probe.vst3).Path
+          $module = Join-Path $bundle 'Contents/x86_64-win/GSNE_PDC_Probe.vst3'
+          if (!(Test-Path -LiteralPath $module -PathType Leaf)) { throw 'Windows VST3 module missing' }
+          $validator = (Resolve-Path build/bin/Release/validator.exe).Path
+          & $validator $bundle 2>&1 | Tee-Object logs/validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator failed' }
+          if (!(Select-String -Path logs/validator.log -Pattern 'Result: 235 tests passed, 0 tests failed' -Quiet)) { throw 'Validator count mismatch' }
+          New-Item -ItemType Directory -Force evaluation | Out-Null
+          Copy-Item -LiteralPath $bundle -Recurse -Destination evaluation
+          Get-ChildItem evaluation -File -Recurse | Get-FileHash -Algorithm SHA256 | Format-List | Out-File logs/evaluation-sha256.txt
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: GSNE-H27-Stage399-pdc-probe-windows-x64
+          path: evaluation/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: GSNE-H27-Stage399-pdc-probe-windows-logs
+          path: logs/
+          if-no-files-found: error
