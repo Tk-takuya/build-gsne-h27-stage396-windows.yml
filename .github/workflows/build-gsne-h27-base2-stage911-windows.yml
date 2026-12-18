@@ -1,0 +1,129 @@
+name: GSNE H27 BASE2 Stage911 Windows x64 Release evaluation build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare and verify source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $archive = 'GSNE_H27_BASE2_STAGE911_WINDOWS_SOURCE.zip'
+          if (!(Test-Path -LiteralPath $archive -PathType Leaf)) {
+            Get-ChildItem -Recurse -File | Select-Object FullName,Length | Out-File logs/source-missing.txt
+            throw "Missing $archive at repository root"
+          }
+          Get-FileHash $archive -Algorithm SHA256 | Format-List | Out-File logs/source-sha256.txt
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '13fff0e8d6b18554cf7bbd21ff95746005bd82a5e52f1ab4d416923fa2450c3d') { throw 'Unexpected BASE2 Stage911 source ZIP SHA256' }
+          Expand-Archive -LiteralPath $archive -DestinationPath work
+          python work/verify_package.py work | Tee-Object logs/source-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Source verification failed' }
+      - name: Fetch pinned build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch 2026.03.18 https://github.com/microsoft/vcpkg.git vcpkg-local
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+          $commit = (git -C vcpkg-local rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg commit lookup failed' }
+          $commit | Out-File logs/vcpkg-commit.txt
+          if ($commit -ne 'c3867e714dd3a51c272826eea77267876517ed99') { throw 'Unexpected vcpkg commit' }
+          & .\vcpkg-local\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          & .\vcpkg-local\vcpkg.exe install zlib:x64-windows-static-release libarchive:x64-windows-static-release openssl:x64-windows-static-release "--overlay-triplets=$PWD/work/triplets" 2>&1 | Tee-Object logs/vcpkg.log
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $deps = Join-Path $PWD 'vcpkg-local/installed/x64-windows-static-release'
+          if (!(Test-Path "$deps/lib/archive.lib")) { throw 'Release archive.lib missing' }
+          $debugLibs = @(Get-ChildItem "$deps/debug/lib" -Filter *.lib -Recurse -ErrorAction SilentlyContinue)
+          if ($debugLibs.Count -ne 0) { throw 'Unexpected Debug libraries in Release-only triplet' }
+          Get-ChildItem "$deps/lib" -Filter *.lib -Recurse | Select-Object FullName,Length | Out-File logs/release-libraries.txt
+          Invoke-WebRequest 'https://archives.boost.io/release/1.83.0/source/boost_1_83_0.zip' -OutFile boost_1_83_0.zip
+          Get-FileHash boost_1_83_0.zip -Algorithm SHA256 | Format-List | Out-File logs/boost-sha256.txt
+          if ((Get-FileHash boost_1_83_0.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c86bd9d9eef795b4b0d3802279419fde5221922805b073b9bd822edecb1ca28e') { throw 'Unexpected Boost SHA256' }
+          Expand-Archive -LiteralPath boost_1_83_0.zip -DestinationPath boost-src
+          if (!(Test-Path boost-src/boost_1_83_0/boost/json/src.hpp)) { throw 'Boost.JSON source missing' }
+      - name: Configure and build product
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolchain = "$PWD/vcpkg-local/scripts/buildsystems/vcpkg.cmake"
+          $boost = "$PWD/boost-src/boost_1_83_0"
+          cmake -S work/source/product -B build-product -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows-static-release' "-DVCPKG_OVERLAY_TRIPLETS=$PWD/work/triplets" '-DCMAKE_CONFIGURATION_TYPES=Release' '-DCMAKE_BUILD_TYPE=Release' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' '-DSMTG_USE_STATIC_CRT=ON' '-DGSNE_WINDOWS_RELEASE_CRT_CHECK=ON' '-DGSNE_STAGE234_FIXED_PDC_DIAGNOSTIC=ON' '-DGSNE_H27_BASIC_FUNCTION_CANDIDATE=ON' '-DGSNE_STAGE344_F3_VELOCITY_CANDIDATE=OFF' '-DGSNE_STAGE404_FIXED_PROFILE_TRIAL=ON' "-DGSNE_RELEASE_DEPENDENCY_ROOT=$PWD/vcpkg-local/installed/x64-windows-static-release" "-DGSNE_BOOST_INCLUDE=$boost" '-DGSNE_FX_DSP_PGO=OFF' '-DGSNE_FX_DSP_FAST_TERMINAL=OFF' '-DGSNE_BUILD_LABEL=R43 H27 BASE2 Stage911 Windows Release evaluation candidate' 2>&1 | Tee-Object logs/configure-product.log
+          $configureExit = $LASTEXITCODE
+          if (Test-Path build-product/CMakeCache.txt) { Get-Content build-product/CMakeCache.txt | Out-File logs/product-cmake-cache.txt }
+          if ($configureExit -ne 0) { throw 'Product configure failed' }
+          if (!(Select-String -Path logs/configure-product.log -Pattern 'GSNE CRT2 effective configurations: Release$')) { throw 'Effective Release configuration not established' }
+          $generated = @(Get-ChildItem build-product -Filter 'gsne-release-archive-*.txt' -File)
+          if ($generated.Count -ne 1 -or $generated[0].Name -ne 'gsne-release-archive-Release.txt') { throw 'Unexpected generated configuration set' }
+          $resolved = (Get-Content build-product/gsne-release-archive-Release.txt -Raw).Trim()
+          $expected = Join-Path $PWD 'vcpkg-local/installed/x64-windows-static-release/lib/archive.lib'
+          $resolved | Out-File logs/resolved-archive.txt
+          if ([IO.Path]::GetFullPath($resolved) -ne [IO.Path]::GetFullPath($expected)) { throw 'Incorrect Release libarchive resolution' }
+          Get-Content build-product/CMakeCache.txt | Out-File logs/product-cmake-cache.txt
+          $proj = Get-ChildItem build-product -Filter GSNE_S20_Prototype.vcxproj -Recurse | Select-Object -First 1
+          if (!$proj) { throw 'Product VS project missing' }
+          Copy-Item $proj.FullName logs/product-vcxproj.xml
+          [xml]$xml = Get-Content $proj.FullName -Raw
+          $release = @($xml.Project.ItemDefinitionGroup | Where-Object { $_.Condition -match 'Release' })
+          if ($release.Count -ne 1 -or $release[0].ClCompile.Optimization -ne 'MaxSpeed') { throw 'Release /O2 MaxSpeed not established' }
+          cmake --build build-product --config Release --target GSNE_S20_Prototype --parallel 2 2>&1 | Tee-Object logs/build-product.log
+          if ($LASTEXITCODE -ne 0) { throw 'Product build failed' }
+          python work/verify_crt_link.py logs/build-product.log | Tee-Object logs/crt-link-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Release CRT link evidence failed' }
+      - name: Build bundled VST3 Validator and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S work/source/validator-sdk -B build-validator -G 'Visual Studio 17 2022' -A x64 -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF 2>&1 | Tee-Object logs/configure-validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator configure failed' }
+          cmake --build build-validator --config Release --target validator --parallel 2 2>&1 | Tee-Object logs/build-validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator build failed' }
+          $validator = Get-ChildItem build-validator -Filter validator.exe -Recurse | Select-Object -First 1
+          if (!$validator) { throw 'Validator executable missing' }
+          $bundle = Join-Path $PWD 'build-product/GSNE_S20_Prototype.vst3'
+          $module = Join-Path $bundle 'Contents/x86_64-win/GSNE_S20_Prototype.vst3'
+          if (!(Test-Path $module)) { throw 'VST3 x64 module missing' }
+          & $validator.FullName -selftest 2>&1 | Tee-Object logs/validator-selftest.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator selftest failed' }
+          Remove-Item Env:GSNE_STAGE234_FIXED_PDC -ErrorAction SilentlyContinue
+          & $validator.FullName $bundle 2>&1 | Tee-Object logs/validator-product.log
+          if ($LASTEXITCODE -ne 0) { throw 'Product validation failed' }
+          if (!(Select-String -Path logs/validator-product.log -Pattern 'Result:\s+235 tests passed, 0 tests failed')) { throw 'Expected 235/235 validation not established' }
+          Get-FileHash $module -Algorithm SHA256 | Format-List | Out-File logs/module-sha256.txt
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin.exe$' } | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin missing' }
+          & $dumpbin.FullName /headers /exports /dependents $module | Out-File logs/module-pe.txt
+          if ($LASTEXITCODE -ne 0) { throw 'PE inspection failed' }
+          python work/verify_windows_candidate.py $module logs 'R43 H27 BASE2 Stage911 Windows Release evaluation candidate' | Tee-Object logs/windows-candidate-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Windows candidate evidence failed' }
+          New-Item -ItemType Directory -Force evaluation | Out-Null
+          Copy-Item $bundle evaluation -Recurse
+          Copy-Item work/source/packages evaluation/packages -Recurse
+          Copy-Item work/source/package/integration/title_packages evaluation/fx-title-packages -Recurse
+          Copy-Item work/README_BASE2_JA.md evaluation
+          Copy-Item work/RESULTS.csv evaluation
+          Copy-Item work/source/licenses evaluation/licenses -Recurse
+          Copy-Item work/FIXED_SMOKE.csv evaluation
+          Copy-Item work/SOURCE_DELTA.csv evaluation
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-H27-BASE2-Stage911-windows-build-logs
+          path: logs/
+          if-no-files-found: warn
+      - name: Upload evaluation bundle
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-H27-BASE2-Stage911-windows-x64-evaluation
+          path: evaluation/
+          if-no-files-found: error
