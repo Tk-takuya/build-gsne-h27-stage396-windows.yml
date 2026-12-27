@@ -1,0 +1,170 @@
+name: GSNE H27 BASE2 Stage1736 Windows x64 integrated evaluation build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and prepare pinned source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $base = 'GSNE_H27_BASE2_STAGE1558_WINDOWS_SOURCE_CANDIDATE.zip'
+          $overlay = 'GSNE_STAGE1736_WINDOWS_INTEGRATION_OVERLAY.zip'
+          foreach ($item in @($base, $overlay)) {
+            if (!(Test-Path -LiteralPath $item -PathType Leaf)) { throw "Missing $item at repository root" }
+            Get-FileHash $item -Algorithm SHA256 | Format-List | Out-File logs/source-sha256.txt -Append
+          }
+          if ((Get-FileHash $base -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'acd2bf3adaa88bed492c321f97b97cf21dbf19344a8c9b288f4fa48a90b3c65f') { throw 'Unexpected Stage1558 source hash' }
+          if ((Get-FileHash $overlay -Algorithm SHA256).Hash.ToLowerInvariant() -ne '04343401784113de49f47a16f8f74c3caa0125769dd4df677b1cc031cdbc15af') { throw 'Unexpected Stage1736 overlay hash' }
+          Expand-Archive -LiteralPath $overlay -DestinationPath work
+          python work/prepare_integrated1736.py $base 2>&1 | Tee-Object logs/source-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Source preparation failed' }
+      - name: Fetch pinned build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch 2026.03.18 https://github.com/microsoft/vcpkg.git vcpkg-local
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+          $commit = (git -C vcpkg-local rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg commit lookup failed' }
+          $commit | Out-File logs/vcpkg-commit.txt
+          if ($commit -ne 'c3867e714dd3a51c272826eea77267876517ed99') { throw 'Unexpected vcpkg commit' }
+          & .\vcpkg-local\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          & .\vcpkg-local\vcpkg.exe install zlib:x64-windows-static-release libarchive:x64-windows-static-release openssl:x64-windows-static-release "--overlay-triplets=$PWD/work/restore/work1560/candidate/triplets" 2>&1 | Tee-Object logs/vcpkg.log
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $deps = Join-Path $PWD 'vcpkg-local/installed/x64-windows-static-release'
+          if (!(Test-Path "$deps/lib/archive.lib")) { throw 'Release archive.lib missing' }
+          $debugLibs = @(Get-ChildItem "$deps/debug/lib" -Filter *.lib -Recurse -ErrorAction SilentlyContinue)
+          if ($debugLibs.Count -ne 0) { throw 'Unexpected Debug libraries in Release-only triplet' }
+          Get-ChildItem "$deps/lib" -Filter *.lib -Recurse | Select-Object FullName,Length | Out-File logs/release-libraries.txt
+          Invoke-WebRequest 'https://archives.boost.io/release/1.83.0/source/boost_1_83_0.zip' -OutFile boost_1_83_0.zip
+          Get-FileHash boost_1_83_0.zip -Algorithm SHA256 | Format-List | Out-File logs/boost-sha256.txt
+          if ((Get-FileHash boost_1_83_0.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c86bd9d9eef795b4b0d3802279419fde5221922805b073b9bd822edecb1ca28e') { throw 'Unexpected Boost SHA256' }
+          Expand-Archive -LiteralPath boost_1_83_0.zip -DestinationPath boost-src
+          if (!(Test-Path boost-src/boost_1_83_0/boost/json/src.hpp)) { throw 'Boost.JSON source missing' }
+      - name: Configure and build integrated product
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $PWD 'build-product'
+          try {
+            & ./work/stage1735/integrated/build_windows1735.ps1 -VcpkgRoot "$PWD/vcpkg-local" -BoostRoot "$PWD/boost-src/boost_1_83_0" -BuildDir $build 2>&1 | Tee-Object logs/configure-build-product.log
+          } finally {
+            foreach ($name in @('CMakeCache.txt','build.log','gsne-release-archive-Release.txt','gsne-crypto-Release.txt')) {
+              if (Test-Path "$build/$name") { Copy-Item "$build/$name" "logs/$name" }
+            }
+            if (Test-Path $build) {
+              $proj = Get-ChildItem $build -Filter GSNE_S20_Prototype.vcxproj -Recurse | Select-Object -First 1
+              if ($proj) { Copy-Item $proj.FullName logs/product-vcxproj.xml }
+            }
+          }
+          if (!(Test-Path logs/build.log)) { throw 'Build log missing' }
+          if (Select-String -Path logs/build.log -Pattern '\bLNK4098\b' -Quiet) { throw 'CRT conflict LNK4098' }
+          [xml]$xml = Get-Content logs/product-vcxproj.xml -Raw
+          $release = @($xml.Project.ItemDefinitionGroup | Where-Object { $_.Condition -match 'Release' })
+          if ($release.Count -ne 1 -or $release[0].ClCompile.Optimization -ne 'MaxSpeed' -or $release[0].ClCompile.RuntimeLibrary -ne 'MultiThreaded') { throw 'Release /O2 /MT not established' }
+      - name: Inspect x64 PE and package unvalidated evaluation candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $PWD 'build-product/GSNE_Integrated1735.vst3'
+          $module = Join-Path $bundle 'Contents/x86_64-win/GSNE_Integrated1735.vst3'
+          if (!(Test-Path $module)) { throw 'Integrated VST3 module missing' }
+          Get-FileHash $module -Algorithm SHA256 | Format-List | Out-File logs/module-sha256.txt
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin.exe$' } | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin missing' }
+          & $dumpbin.FullName /headers /exports /dependents $module | Out-File logs/module-pe.txt
+          if ($LASTEXITCODE -ne 0) { throw 'PE inspection failed' }
+          @'
+          import hashlib, pathlib, re, struct, sys
+          p=pathlib.Path(sys.argv[1]); b=p.read_bytes(); off=struct.unpack_from('<I',b,0x3c)[0]
+          assert b[:2]==b'MZ' and b[off:off+4]==b'PE\0\0' and struct.unpack_from('<H',b,off+4)[0]==0x8664 and struct.unpack_from('<H',b,off+24)[0]==0x20b and struct.unpack_from('<H',b,off+22)[0]&0x2000, 'not x64 PE DLL'
+          label=b'H27 Stage1735 integrated evaluation (unverified)'
+          assert label in b or label.decode().encode('utf-16le') in b, 'missing build label'
+          t=pathlib.Path('logs/module-pe.txt').read_text(encoding='utf-8-sig',errors='replace')
+          assert all(x in t for x in ('GetPluginFactory','InitDll','ExitDll')), 'missing VST3 exports'
+          for line in t.splitlines():
+              assert not re.fullmatch(r'(?:vcruntime|msvcp|msvcr|libarchive|archive|libcrypto|libssl|zlib|zlib1)[^ ]*\.dll',line.strip(),re.I), 'unexpected dynamic dependency '+line
+          print('PASS x64 PE DLL, label, exports, direct dependency screen',hashlib.sha256(b).hexdigest())
+          '@ | Set-Content -Encoding utf8 verify_pe1736.py
+          python verify_pe1736.py $module | Tee-Object logs/windows-pe-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'PE evidence failed' }
+          New-Item -ItemType Directory -Force evaluation | Out-Null
+          Copy-Item $bundle evaluation -Recurse
+          Copy-Item work/bank evaluation/bank -Recurse
+          Copy-Item work/README_JA.md evaluation/README_STAGE1736_JA.md
+          Copy-Item work/restore/work1560/candidate/source/licenses evaluation/licenses -Recurse
+          # The legacy title metadata is not inside the overlay. Extract only the pinned package paths.
+          @'
+          import pathlib, shutil, zipfile
+          with zipfile.ZipFile('GSNE_H27_BASE2_STAGE1558_WINDOWS_SOURCE_CANDIDATE.zip') as z:
+              for i in z.infolist():
+                  if i.is_dir(): continue
+                  for prefix,dst in [('source/packages/','packages'),('source/package/integration/title_packages/','fx-title-packages')]:
+                      if i.filename.startswith(prefix):
+                          rel=pathlib.PurePosixPath(i.filename[len(prefix):])
+                          assert not rel.is_absolute() and '..' not in rel.parts and '\\' not in str(rel) and ':' not in str(rel)
+                          p=pathlib.Path('evaluation')/dst/rel; p.parent.mkdir(parents=True,exist_ok=True)
+                          with z.open(i) as src,p.open('wb') as out: shutil.copyfileobj(src,out)
+          '@ | Set-Content -Encoding utf8 copy_packages1736.py
+          python copy_packages1736.py
+          if ($LASTEXITCODE -ne 0) { throw 'Legacy metadata packaging failed' }
+          'COMPILED / PE CHECKED; VALIDATOR NOT YET RUN; DAW NOT CERTIFIED' | Set-Content evaluation/VALIDATION_STATUS.txt
+          'ready' | Set-Content logs/evaluation-ready.txt
+      - name: Build bundled Validator and test all classes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = 'work/restore/work1560/candidate/source/validator-sdk'
+          cmake -S $sdk -B build-validator -G 'Visual Studio 17 2022' -A x64 -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF 2>&1 | Tee-Object logs/configure-validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator configure failed' }
+          cmake --build build-validator --config Release --target validator --parallel 2 2>&1 | Tee-Object logs/build-validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator build failed' }
+          $validator = Get-ChildItem build-validator -Filter validator.exe -Recurse | Select-Object -First 1
+          if (!$validator) { throw 'Validator executable missing' }
+          & $validator.FullName -selftest 2>&1 | Tee-Object logs/validator-selftest.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator selftest failed' }
+          Remove-Item Env:GSNE_STAGE234_FIXED_PDC -ErrorAction SilentlyContinue
+          'VALIDATOR STARTED; NOT PASSED; DAW NOT CERTIFIED' | Set-Content evaluation/VALIDATION_STATUS.txt
+          & $validator.FullName "$PWD/build-product/GSNE_Integrated1735.vst3" 2>&1 | Tee-Object logs/validator-product.log
+          $exit = $LASTEXITCODE
+          $exit | Out-File logs/validator-exit.txt
+          if ($exit -ne 0) { throw 'Integrated product validation failed' }
+          @'
+          import pathlib,re
+          t=pathlib.Path('logs/validator-product.log').read_text(encoding='utf-8-sig',errors='replace')
+          rows=re.findall(r'Class Info \d+:\s*name = ([^\r\n]+)\s*category = ([^\r\n]+)',t)
+          expected=['GSNE','GSNE Controller','GSNE Direct','GSNE Direct Controller','GSNE Fixed 2048 (trial)','GSNE Fixed 2048 Controller','GSNE Fixed 4096 (trial)','GSNE Fixed 4096 Controller','GSNE Fixed 8192 (trial)','GSNE Fixed 8192 Controller','GSNE Fixed 16384 (candidate)','GSNE Fixed 16384 Controller','GSNE YM2610B (evaluation)','GSNE YM2610B Controller (evaluation)']
+          assert len(rows)==14 and sorted(n.strip() for n,c in rows)==sorted(expected), 'factory class mismatch: '+repr(rows)
+          assert sum(c.strip()=='Audio Module Class' for n,c in rows)==7, 'processor count mismatch'
+          assert sum(c.strip()=='Component Controller Class' for n,c in rows)==7, 'controller count mismatch'
+          counts=re.findall(r'Result:\s*(\d+) tests passed,\s*(\d+) tests failed',t)
+          assert counts and int(counts[-1][0])>0 and int(counts[-1][1])==0, 'Validator result missing or failed: '+repr(counts)
+          print('PASS 14 factory classes / 7 processors / 7 controllers; Validator',counts[-1])
+          '@ | Set-Content -Encoding utf8 verify_validator1736.py
+          python verify_validator1736.py | Tee-Object logs/validator-summary.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Factory/Validator evidence failed' }
+          'VALIDATOR PASSED / 14 CLASSES; DAW AND ORIGINAL AUDIO NOT CERTIFIED' | Set-Content evaluation/VALIDATION_STATUS.txt
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-H27-BASE2-Stage1736-windows-build-logs
+          path: logs/
+          if-no-files-found: warn
+      - name: Upload evaluation candidate even if Validator fails
+        if: always() && hashFiles('logs/evaluation-ready.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-H27-BASE2-Stage1736-windows-x64-evaluation
+          path: evaluation/
+          if-no-files-found: error
